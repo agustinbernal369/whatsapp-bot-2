@@ -3,6 +3,7 @@ const {
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   downloadMediaMessage,
   downloadContentFromMessage
 } = require("@whiskeysockets/baileys");
@@ -4379,6 +4380,11 @@ const server = http.createServer(async (req, res) => {
   if (req.url === "/api/reset-session" || req.url === "/api/restart-qr" || req.url === "/api/logout") {
     console.log("[BOT] Solicitando nuevo código QR y reseteando sesión de WhatsApp...");
     try {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      reconnectAttempts = 0;
       if (currentSocket) {
         try { currentSocket.end(); } catch (e) {}
       }
@@ -4387,7 +4393,7 @@ const server = http.createServer(async (req, res) => {
       }
       isConnected = false;
       currentQR = null;
-      setTimeout(() => startBot(), 1500);
+      reconnectTimer = setTimeout(() => startBot(), 1500);
       res.writeHead(302, { Location: "/api/qr" });
       res.end();
       return;
@@ -4486,61 +4492,157 @@ server.listen(PORT, () => {
   }
 });
 
-async function startBot() {
-  const { state, saveCreds } = await useMultiFileAuthState("auth_info_baileys");
-  const { version, isLatest } = await fetchLatestBaileysVersion();
-  console.log(`[BOT] Iniciando Baileys v${version.join(".")} (Última: ${isLatest})`);
+let reconnectAttempts = 0;
+let reconnectTimer = null;
+let isStartingBot = false;
 
-  const sock = makeWASocket({
-    version,
-    logger: pino({ level: "silent" }),
-    auth: state,
-    printQRInTerminal: false,
-    syncFullHistory: false,
-    getMessage: async (key) => {
-      const stored = messageStore.get(key?.id);
-      return stored?.message || undefined;
-    }
-  });
-  currentSocket = sock;
-
-  sock.ev.on("creds.update", saveCreds);
-
-  sock.ev.on("connection.update", async (update) => {
-    const { connection, lastDisconnect, qr } = update;
-
-    if (qr) {
-      currentQR = qr;
-      isConnected = false;
-      console.log("\n[BOT] Nuevo código QR disponible");
-      qrcodeTerminal.generate(qr, { small: true });
-    }
-
-    if (connection === "close") {
-      isConnected = false;
-      const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-      console.log(`[BOT] Conexión cerrada. Motivo: ${statusCode}. ¿Reconectar?: ${shouldReconnect}`);
-      if (shouldReconnect) {
-        setTimeout(() => startBot(), 2500);
-      } else {
-        console.log("[BOT] Sesión cerrada definitivamente por WhatsApp (logged out). Limpiando credenciales y generando nuevo QR...");
-        try {
-          if (fs.existsSync("auth_info_baileys")) {
-            fs.rmSync("auth_info_baileys", { recursive: true, force: true });
+function fetchWaRevisionFromSw() {
+  return new Promise((resolve) => {
+    try {
+      const req = https.get(
+        "https://web.whatsapp.com/sw.js",
+        {
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "*/*"
+          },
+          timeout: 7000
+        },
+        (res) => {
+          if (res.statusCode !== 200) {
+            res.resume();
+            return resolve(null);
           }
-        } catch (e) {}
-        currentQR = null;
-        setTimeout(() => startBot(), 1500);
-      }
-    } else if (connection === "open") {
-      isConnected = true;
-      currentQR = null;
-      console.log("\n*******************************************************");
-      console.log("  BOT CONECTADO CON ÉXITO A WHATSAPP Y LISTO PARA RESPONDER!");
-      console.log("*******************************************************\n");
+          let body = "";
+          res.on("data", (chunk) => {
+            body += chunk.toString("utf8");
+            if (body.length > 150000) res.destroy();
+          });
+          res.on("end", () => {
+            const m = body.match(/\\?"client_revision\\?"\s*:\s*(\d+)/);
+            if (m && m[1]) {
+              const rev = Number(m[1]);
+              if (!isNaN(rev) && rev > 1000000000) {
+                return resolve([2, 3000, rev]);
+              }
+            }
+            resolve(null);
+          });
+        }
+      );
+      req.on("timeout", () => {
+        try { req.destroy(); } catch (e) {}
+        resolve(null);
+      });
+      req.on("error", () => resolve(null));
+    } catch (e) {
+      resolve(null);
     }
   });
+}
+
+async function getLiveWaWebVersion() {
+  const candidates = [[2, 3000, 1056633114]];
+
+  try {
+    const swVer = await fetchWaRevisionFromSw();
+    if (swVer) candidates.push(swVer);
+  } catch (e) {}
+
+  if (typeof fetchLatestWaWebVersion === "function") {
+    try {
+      const waInfo = await fetchLatestWaWebVersion({});
+      if (waInfo && Array.isArray(waInfo.version) && waInfo.version.length === 3) {
+        candidates.push(waInfo.version);
+      }
+    } catch (e) {}
+  }
+
+  try {
+    const bInfo = await fetchLatestBaileysVersion();
+    if (bInfo && Array.isArray(bInfo.version) && bInfo.version.length === 3) {
+      candidates.push(bInfo.version);
+    }
+  } catch (e) {}
+
+  candidates.sort((a, b) => (Number(b[2]) || 0) - (Number(a[2]) || 0));
+  return candidates[0];
+}
+
+async function startBot() {
+  if (isStartingBot) return;
+  isStartingBot = true;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+
+  try {
+    const { state, saveCreds } = await useMultiFileAuthState("auth_info_baileys");
+    const version = await getLiveWaWebVersion();
+    console.log(`[BOT] Iniciando Baileys con WA Web v${version.join(".")}`);
+
+    const sock = makeWASocket({
+      version,
+      logger: pino({ level: "silent" }),
+      auth: state,
+      printQRInTerminal: false,
+      syncFullHistory: false,
+      getMessage: async (key) => {
+        const stored = messageStore.get(key?.id);
+        return stored?.message || undefined;
+      }
+    });
+    currentSocket = sock;
+
+    sock.ev.on("creds.update", saveCreds);
+
+    sock.ev.on("connection.update", async (update) => {
+      const { connection, lastDisconnect, qr } = update;
+
+      if (qr) {
+        currentQR = qr;
+        isConnected = false;
+        console.log("\n[BOT] Nuevo código QR disponible");
+        qrcodeTerminal.generate(qr, { small: true });
+      }
+
+      if (connection === "close") {
+        isConnected = false;
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+        console.log(`[BOT] Conexión cerrada. Motivo: ${statusCode}. ¿Reconectar?: ${shouldReconnect}`);
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        if (shouldReconnect) {
+          reconnectAttempts++;
+          const delayMs = statusCode === 405
+            ? Math.min(60000, 5000 * Math.pow(2, Math.min(reconnectAttempts - 1, 4)))
+            : Math.min(30000, 2500 * Math.min(reconnectAttempts, 6));
+          console.log(`[BOT] Reintentando conexión en ${Math.round(delayMs / 1000)}s (intento #${reconnectAttempts})...`);
+          reconnectTimer = setTimeout(() => startBot(), delayMs);
+        } else {
+          reconnectAttempts = 0;
+          console.log("[BOT] Sesión cerrada definitivamente por WhatsApp (logged out). Limpiando credenciales y generando nuevo QR...");
+          try {
+            if (fs.existsSync("auth_info_baileys")) {
+              fs.rmSync("auth_info_baileys", { recursive: true, force: true });
+            }
+          } catch (e) {}
+          currentQR = null;
+          reconnectTimer = setTimeout(() => startBot(), 1500);
+        }
+      } else if (connection === "open") {
+        isConnected = true;
+        currentQR = null;
+        reconnectAttempts = 0;
+        console.log("\n*******************************************************");
+        console.log("  BOT CONECTADO CON ÉXITO A WHATSAPP Y LISTO PARA RESPONDER!");
+        console.log("*******************************************************\n");
+      }
+    });
 
   sock.ev.on("messages.upsert", async (m) => {
     try {
@@ -5136,6 +5238,14 @@ REGLAS ESTRICTAS DE ATENCIÓN Y VENTAS:
       console.error("[BOT ERROR]:", err);
     }
   });
+  } catch (startErr) {
+    console.error("[BOT START ERROR]:", startErr.message);
+    reconnectAttempts++;
+    const retryMs = Math.min(30000, 3000 * reconnectAttempts);
+    reconnectTimer = setTimeout(() => startBot(), retryMs);
+  } finally {
+    isStartingBot = false;
+  }
 }
 
 startBot();
