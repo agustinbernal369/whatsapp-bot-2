@@ -1017,7 +1017,14 @@ function parseReceiptAmount(val) {
       str = parts.join("");
     }
   } else if (str.includes(",")) {
-    str = str.replace(",", ".");
+    const parts = str.split(",");
+    if (parts.length === 2 && parts[1].length === 3) {
+      str = parts[0] + parts[1];
+    } else if (parts.length > 2) {
+      str = parts.join("");
+    } else {
+      str = str.replace(",", ".");
+    }
   }
   return parseFloat(str) || 0;
 }
@@ -2147,6 +2154,11 @@ const server = http.createServer(async (req, res) => {
         }
 
         if (Array.isArray(payload.rules)) {
+          payload.rules.forEach(r => {
+            if (r && r.receiptCheck && r.receiptCheck.expectedAmount !== undefined) {
+              r.receiptCheck.expectedAmount = parseReceiptAmount(r.receiptCheck.expectedAmount);
+            }
+          });
           fs.writeFileSync(rulesPath, JSON.stringify(payload.rules, null, 2), "utf8");
           rules = payload.rules;
         }
@@ -3491,7 +3503,19 @@ const server = http.createServer(async (req, res) => {
               if (rcCheck) rule.receiptCheck.enabled = rcCheck.checked;
 
               const rcAmount = document.getElementById('rule_rc_amount_' + rIdx);
-              if (rcAmount) rule.receiptCheck.expectedAmount = parseFloat(rcAmount.value) || 0;
+              if (rcAmount) {
+                let amtStr = String(rcAmount.value || '').replace(/[^0-9.,]/g, '').trim();
+                if (amtStr.includes('.') && amtStr.includes(',')) {
+                  amtStr = amtStr.replace(/\./g, '').replace(',', '.');
+                } else if (amtStr.includes('.')) {
+                  const pts = amtStr.split('.');
+                  amtStr = (pts.length === 2 && pts[1].length === 3) || pts.length > 2 ? pts.join('') : amtStr;
+                } else if (amtStr.includes(',')) {
+                  const pts = amtStr.split(',');
+                  amtStr = (pts.length === 2 && pts[1].length === 3) || pts.length > 2 ? pts.join('') : amtStr.replace(',', '.');
+                }
+                rule.receiptCheck.expectedAmount = parseFloat(amtStr) || 0;
+              }
 
               const rcHolder = document.getElementById('rule_rc_holder_' + rIdx);
               if (rcHolder) rule.receiptCheck.expectedHolder = rcHolder.value.trim();
@@ -3985,7 +4009,7 @@ const server = http.createServer(async (req, res) => {
                     <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(200px, 1fr));gap:10px;margin-bottom:10px;">
                       <div>
                         <label style="display:block;font-size:11px;font-weight:bold;color:#065f46;margin-bottom:4px;">💵 Monto a verificar ($):</label>
-                        <input type="number" id="rule_rc_amount_\${rIdx}" value="\${rc.expectedAmount || ''}" placeholder="ej: 4900 o 2500" style="width:100%;padding:7px 10px;border:1px solid #6ee7b7;border-radius:6px;font-size:13px;font-weight:bold;background:white;" />
+                        <input type="text" inputmode="numeric" id="rule_rc_amount_\${rIdx}" value="\${rc.expectedAmount || ''}" placeholder="ej: 5400 o 5.400" style="width:100%;padding:7px 10px;border:1px solid #6ee7b7;border-radius:6px;font-size:13px;font-weight:bold;background:white;" />
                         <span style="font-size:10px;color:#047857;">Monto exacto esperado en el comprobante</span>
                       </div>
                       <div>
