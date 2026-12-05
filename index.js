@@ -425,6 +425,51 @@ function cleanForMatch(str) {
     .trim();
 }
 
+function extractAdTag(text) {
+  if (!text) return null;
+  const bracketOrHash = text.match(/(\[[a-zA-Z0-9_\-\. ]+\]|#[a-zA-Z0-9_\-]+)/);
+  if (bracketOrHash) return bracketOrHash[1];
+  const emojiTag = text.match(/([\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]\uFE0F?\s*\d{1,3}[a-zA-Z]?)/u);
+  if (emojiTag) return emojiTag[1].replace(/\s+/g, "");
+  return null;
+}
+
+function recordFinanceEntry({ remoteJid, remoteJidAlt, rawText, amount, clientName, operationId, productId, rule, status }) {
+  const clientPhone = (remoteJidAlt || remoteJid || "").replace(/@[^]+/, "");
+  const matchedProduct = products.find(p => p.id === productId);
+  const nowSale = new Date();
+  const uState = userState[remoteJid] || (remoteJidAlt ? userState[remoteJidAlt] : {}) || {};
+  const firstSeen = uState.firstSeenAt || Date.now();
+  const diffMinutes = Math.max(0, Math.round((Date.now() - firstSeen) / 60000));
+  const isDirect = diffMinutes <= 25;
+  const originMsg = uState.firstMessage || (rawText ? rawText.trim().substring(0, 150) : "Mensaje directo / Sin anuncio");
+  const adTag = uState.adTag || extractAdTag(originMsg);
+
+  const entry = {
+    id: "sale_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
+    timestamp: Date.now(),
+    date: nowSale.toLocaleDateString("es-AR", { timeZone: "America/Argentina/Buenos_Aires" }),
+    time: nowSale.toLocaleTimeString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", hour12: false }),
+    phone: clientPhone,
+    clientName: clientName || "Cliente WhatsApp",
+    amount: Number(amount) || 0,
+    operationId: operationId || "N/A",
+    productId: productId || "unknown",
+    productName: matchedProduct ? matchedProduct.name : (rule?.name || "Producto"),
+    ruleName: rule?.name || "Sin regla",
+    ruleId: rule?.id || "none",
+    status: status || "Aprobado ✅",
+    originMessage: originMsg,
+    adTag: adTag,
+    leadTimeMinutes: diffMinutes,
+    saleType: isDirect ? "Directa ⚡" : "Seguimiento ⏰"
+  };
+
+  sales.unshift(entry);
+  saveSales();
+  return entry;
+}
+
 function extractMessage(msg) {
   let m = msg.message;
   if (!m) return { text: "", hasImage: false, hasAudio: false, audioMime: "" };
@@ -598,6 +643,7 @@ Analizá minuciosamente esta imagen o comprobante y devolvé ÚNICAMENTE un JSON
 {
   "esComprobante": true,
   "monto": 4800,
+  "remitente": "Nombre y apellido de quien ENVÍA o realiza la transferencia (origen), o null si no figura",
   "destinatario": "Nombre y apellido del receptor o titular de destino que recibe el dinero tal como figura",
   "alias_cbu": "Alias o CBU/CVU de destino si se ve",
   "cuit_cuil": "CUIT o CUIL de 11 dígitos de la cuenta de destino o receptor (NUNCA del remitente u origen)",
@@ -614,7 +660,8 @@ Reglas estrictas:
 5. "fecha": convertila al formato YYYY-MM-DD (ej: "08 de octubre 2026" -> "2026-10-08"). Si no tiene año, asumí el año en curso.
 6. "hora": formato de 24 horas "HH:mm" (ej: "15:03"). Si el comprobante NO indica la hora, poné null.
 7. "numeroOperacion": extraé el ID, número de transacción o comprobante. Si no figura, poné null.
-8. "alias_cbu": extraé el Alias o CBU/CVU de la cuenta de destino si figura en el comprobante (ej: 'Ruta.Crecimiento'). Si no figura, poné null.`
+8. "alias_cbu": extraé el Alias o CBU/CVU de la cuenta de destino si figura en el comprobante (ej: 'Ruta.Crecimiento'). Si no figura, poné null.
+9. "remitente": extraé el nombre y apellido de la persona que ENVÍA la transferencia (origen). Nunca pongas al destinatario acá; si no figura quien envía, poné null.`
             },
             {
               inline_data: {
@@ -1611,12 +1658,13 @@ const server = http.createServer(async (req, res) => {
     const yest = new Date(now.getTime() - 24 * 60 * 60 * 1000);
     const yestStr = yest.toLocaleDateString("es-AR", { timeZone: "America/Argentina/Buenos_Aires" });
 
-    const todaySales = sales.filter(s => s.date === todayStr);
-    const yesterdaySales = sales.filter(s => s.date === yestStr);
+    const approvedSales = sales.filter(s => Number(s.amount || 0) > 0);
+    const todaySales = approvedSales.filter(s => s.date === todayStr);
+    const yesterdaySales = approvedSales.filter(s => s.date === yestStr);
     const todayTotal = todaySales.reduce((a, b) => a + Number(b.amount || 0), 0);
     const yesterdayTotal = yesterdaySales.reduce((a, b) => a + Number(b.amount || 0), 0);
-    const allTimeTotal = sales.reduce((a, b) => a + Number(b.amount || 0), 0);
-    const avgTicket = sales.length > 0 ? (allTimeTotal / sales.length) : 0;
+    const allTimeTotal = approvedSales.reduce((a, b) => a + Number(b.amount || 0), 0);
+    const avgTicket = approvedSales.length > 0 ? (allTimeTotal / approvedSales.length) : 0;
 
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
     return res.end(JSON.stringify({
@@ -1628,7 +1676,7 @@ const server = http.createServer(async (req, res) => {
         yesterdayTotal,
         yesterdayCount: yesterdaySales.length,
         allTimeTotal,
-        allTimeCount: sales.length,
+        allTimeCount: approvedSales.length,
         avgTicket
       },
       products
@@ -4716,10 +4764,10 @@ async function startBot() {
           const trimmedMsg = rawText.trim().substring(0, 150);
           userState[remoteJid].firstMessage = trimmedMsg;
           
-          // Extraer tag si viene entre corchetes ej: [V1], [PROMO], #AD1
-          const tagMatch = trimmedMsg.match(/(\[[a-zA-Z0-9_\-\. ]+\]|#[a-zA-Z0-9_\-]+)/);
-          if (tagMatch) {
-            userState[remoteJid].adTag = tagMatch[1];
+          // Extraer tag si viene entre corchetes [V1], con #AD1, o emoji+número ej: 🐾1, 🐾2
+          const detectedTag = extractAdTag(trimmedMsg);
+          if (detectedTag) {
+            userState[remoteJid].adTag = detectedTag;
           }
           saveUserState();
         }
@@ -4924,46 +4972,51 @@ async function startBot() {
                     saveUserState();
 
                     // Registrar venta en el Panel de Finanzas de forma ultrarrápida
-                    const clientPhone = (remoteJidAlt || remoteJid).replace(/@[^]+/, "");
-                    const matchedProduct = products.find(p => p.id === currentBoughtProd);
-                    const nowSale = new Date();
-                    const uState = userState[remoteJid] || (remoteJidAlt ? userState[remoteJidAlt] : {}) || {};
-                    const firstSeen = uState.firstSeenAt || Date.now();
-                    const diffMinutes = Math.max(0, Math.round((Date.now() - firstSeen) / 60000));
-                    const isDirect = diffMinutes <= 25;
-                    const originMsg = uState.firstMessage || (rawText ? rawText.trim().substring(0, 150) : "Mensaje directo / Sin anuncio");
-                    
-                    let adTag = uState.adTag || null;
-                    if (!adTag && originMsg) {
-                      const tagMatch = originMsg.match(/(\[[a-zA-Z0-9_\-\. ]+\]|#[a-zA-Z0-9_\-]+)/);
-                      if (tagMatch) adTag = tagMatch[1];
-                    }
-
-                    const newSale = {
-                      id: "sale_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-                      timestamp: Date.now(),
-                      date: nowSale.toLocaleDateString("es-AR", { timeZone: "America/Argentina/Buenos_Aires" }),
-                      time: nowSale.toLocaleTimeString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", hour12: false }),
-                      phone: clientPhone,
-                      clientName: geminiResult?.remitente || geminiResult?.titular_origen || validation?.sender || "Cliente WhatsApp",
+                    const newSale = recordFinanceEntry({
+                      remoteJid,
+                      remoteJidAlt,
+                      rawText,
                       amount: Number(targetReceiptRule?.receiptCheck?.expectedAmount) || Number(geminiResult?.monto) || 4800,
+                      clientName: geminiResult?.remitente || geminiResult?.titular_origen || validation?.sender || "Cliente WhatsApp",
                       operationId: validation.opId || geminiResult?.numeroOperacion || "N/A",
                       productId: currentBoughtProd,
-                      productName: matchedProduct ? matchedProduct.name : targetReceiptRule.name,
-                      ruleName: targetReceiptRule.name,
-                      ruleId: targetReceiptRule.id,
-                      status: "Aprobado ✅",
-                      originMessage: originMsg,
-                      adTag: adTag,
-                      leadTimeMinutes: diffMinutes,
-                      saleType: isDirect ? "Directa ⚡" : "Seguimiento ⏰"
-                    };
-                    sales.unshift(newSale);
-                    saveSales();
+                      rule: targetReceiptRule,
+                      status: "Aprobado ✅"
+                    });
                     console.log(`[BOT FINANZAS] ¡Venta registrada! $${newSale.amount} de ${newSale.phone} (${newSale.productName})`);
 
                     matchedRule = targetReceiptRule;
                   } else {
+                    const reasonMap = {
+                      not_receipt: "No es comprobante legible",
+                      insufficient_amount: `Monto insuficiente ($${parseReceiptAmount(geminiResult?.monto)} vs $${targetReceiptRule?.receiptCheck?.expectedAmount || 0})`,
+                      wrong_holder: "Destinatario o alias no coincide",
+                      duplicate_receipt: "Comprobante duplicado",
+                      expired: "Comprobante vencido"
+                    };
+                    const reasonLabel = reasonMap[validation.reason] || validation.reason || "Rechazado";
+
+                    recentIncoming.unshift({
+                      time: new Date().toLocaleTimeString("es-AR", { hour12: false }),
+                      remoteJid,
+                      remoteJidAlt: remoteJidAlt || null,
+                      text: "[Foto/Comprobante - Rechazado]",
+                      matchedRule: `❌ ${reasonLabel}`
+                    });
+                    if (recentIncoming.length > 30) recentIncoming.pop();
+
+                    recordFinanceEntry({
+                      remoteJid,
+                      remoteJidAlt,
+                      rawText,
+                      amount: 0,
+                      clientName: geminiResult?.remitente || geminiResult?.titular_origen || "Cliente WhatsApp",
+                      operationId: geminiResult?.numeroOperacion || "RECHAZADO",
+                      productId: targetReceiptRule.productId || currentProd,
+                      rule: targetReceiptRule,
+                      status: `❌ Rechazado (${reasonLabel})`
+                    });
+
                     console.log(`[BOT RECEIPT] Enviando mensaje de rechazo a ${remoteJid}: "${validation.userMessage}"`);
                     await safeSendMessage(sock, remoteJid, { text: validation.userMessage });
                     if (!Array.isArray(userState[remoteJid].chatHistory)) userState[remoteJid].chatHistory = [];
@@ -4998,29 +5051,49 @@ async function startBot() {
                   userState[remoteJid].updatedAt = Date.now();
                   saveUserState();
 
-                  const clientPhone = (remoteJidAlt || remoteJid).replace(/@[^]+/, "");
-                  const matchedProduct = products.find(p => p.id === currentBoughtProd);
-                  const nowSale = new Date();
-                  const newSale = {
-                    id: "sale_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-                    timestamp: Date.now(),
-                    date: nowSale.toLocaleDateString("es-AR", { timeZone: "America/Argentina/Buenos_Aires" }),
-                    time: nowSale.toLocaleTimeString("es-AR", { timeZone: "America/Argentina/Buenos_Aires", hour12: false }),
-                    phone: clientPhone,
-                    clientName: "Cliente WhatsApp (Revisión Cuota IA)",
+                  recordFinanceEntry({
+                    remoteJid,
+                    remoteJidAlt,
+                    rawText,
                     amount: Number(targetReceiptRule?.receiptCheck?.expectedAmount) || 4800,
+                    clientName: "Cliente WhatsApp (Revisión Cuota IA)",
                     operationId: "FALLBACK_CUOTA_IA",
                     productId: currentBoughtProd,
-                    productName: matchedProduct ? matchedProduct.name : targetReceiptRule.name,
-                    ruleName: targetReceiptRule.name,
-                    ruleId: targetReceiptRule.id,
+                    rule: targetReceiptRule,
                     status: "Revisión Manual (Cuota IA) ⚠️"
-                  };
-                  sales.unshift(newSale);
-                  saveSales();
+                  });
 
                   matchedRule = targetReceiptRule;
                 }
+              } else {
+                console.error(`[BOT RECEIPT ERROR] No se pudo descargar la imagen/comprobante de ${remoteJid}.`);
+                const fallbackRule = receiptRules.find((r) => !clientHistory.includes(r.id)) || receiptRules[0];
+
+                recentIncoming.unshift({
+                  time: new Date().toLocaleTimeString("es-AR", { hour12: false }),
+                  remoteJid,
+                  remoteJidAlt: remoteJidAlt || null,
+                  text: "[Foto/Comprobante - Error descarga]",
+                  matchedRule: "⚠️ Error al descargar"
+                });
+                if (recentIncoming.length > 30) recentIncoming.pop();
+
+                recordFinanceEntry({
+                  remoteJid,
+                  remoteJidAlt,
+                  rawText,
+                  amount: 0,
+                  clientName: "Cliente WhatsApp",
+                  operationId: "ERROR_DESCARGA",
+                  productId: fallbackRule?.productId || currentProd,
+                  rule: fallbackRule,
+                  status: "⚠️ Error al descargar imagen"
+                });
+
+                await safeSendMessage(sock, remoteJid, {
+                  text: "No pude descargar bien la captura de tu comprobante, ¿me la podés reenviar como foto por favor? 🙏"
+                });
+                return;
               }
             }
           } else if (!matchedRule) {

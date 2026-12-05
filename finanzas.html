@@ -590,12 +590,17 @@
           saleTypeBadge = `<span class="badge" style="background:#fef3c7;color:#b45309;font-size:10px;">⏰ Seguimiento ${hours}</span>`;
         }
 
+        const isAlert = Number(s.amount || 0) <= 0 || (s.status || "").includes("Rechazado") || (s.status || "").includes("Error");
+        const amountHtml = isAlert
+          ? `<span style="color:#dc2626;font-weight:700;">$0</span><div style="font-size:11px;color:#b91c1c;margin-top:2px;">${s.status || "Revisión ⚠️"}</div>`
+          : `$${Number(s.amount).toLocaleString("es-AR")}`;
+
         return `
-          <tr>
+          <tr style="${isAlert ? "background:#fef2f2;" : ""}">
             <td><strong>${s.date}</strong> <span style="color:var(--text-muted);font-size:12px;">${s.time}</span></td>
             <td>${waLink}</td>
             <td>${s.clientName || "Cliente WhatsApp"}</td>
-            <td class="amount-cell">$${Number(s.amount).toLocaleString("es-AR")}</td>
+            <td class="amount-cell">${amountHtml}</td>
             <td style="max-width:280px;">${adHtml}</td>
             <td>
               <code>${s.operationId}</code>
@@ -615,8 +620,9 @@
       const container = document.getElementById("adsSummaryContainer");
       if (!container) return;
 
-      if (!sales || sales.length === 0) {
-        container.innerHTML = `<div style="text-align:center;color:var(--text-muted);padding:20px;">No hay ventas registradas para los filtros actuales.</div>`;
+      const approvedSales = (sales || []).filter(s => Number(s.amount || 0) > 0);
+      if (approvedSales.length === 0) {
+        container.innerHTML = `<div style="text-align:center;color:var(--text-muted);padding:20px;">No hay ventas aprobadas para los filtros actuales.</div>`;
         return;
       }
 
@@ -625,7 +631,7 @@
       let totalDirect = 0;
       let totalFollowUp = 0;
 
-      sales.forEach(s => {
+      approvedSales.forEach(s => {
         const tag = s.adTag || null;
         let groupKey = tag;
         if (!groupKey) {
@@ -658,7 +664,7 @@
       });
 
       const sortedAds = Object.values(adGroups).sort((a, b) => b.totalRevenue - a.totalRevenue);
-      const grandTotal = sales.reduce((acc, s) => acc + Number(s.amount || 0), 0) || 1;
+      const grandTotal = approvedSales.reduce((acc, s) => acc + Number(s.amount || 0), 0) || 1;
 
       let cardsHtml = `
         <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:15px; margin-bottom:15px;">
@@ -706,7 +712,7 @@
       cardsHtml += `</div>`;
 
       // Barra de resumen general (Directas vs Seguimiento)
-      const directPctGlobal = Math.round((totalDirect / (sales.length || 1)) * 100);
+      const directPctGlobal = Math.round((totalDirect / (approvedSales.length || 1)) * 100);
       const followUpPctGlobal = 100 - directPctGlobal;
 
       cardsHtml += `

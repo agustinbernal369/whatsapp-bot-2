@@ -1,2 +1,19 @@
-﻿[]
-
+﻿{
+    "id":  "sale_1796333616761_ep5iy",
+    "timestamp":  1796333616761,
+    "date":  "3/12/2026",
+    "time":  "18:33:36",
+    "phone":  "5492625451690",
+    "clientName":  "Cliente WhatsApp",
+    "amount":  5500,
+    "operationId":  "c8d62e7b-affc-463b-8168-ba148a1be190",
+    "productId":  "prod_1796308235965",
+    "productName":  "MASCOTAS ROPA",
+    "ruleName":  "3. Entrega de Enlaces (Cerrajería - $4.800)",
+    "ruleId":  "rule_1796308235965_2",
+    "status":  "Aprobado ✅",
+    "originMessage":  "¡Hola! 🐾1 Me interesa el curso online de camas y ropa para mascotas.",
+    "adTag":  null,
+    "leadTimeMinutes":  5,
+    "saleType":  "Directa ⚡"
+}
