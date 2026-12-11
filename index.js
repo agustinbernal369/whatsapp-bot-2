@@ -186,7 +186,7 @@ function loadUserState() {
 }
 function saveUserState() {
   try {
-    fs.writeFileSync(userStatePath, JSON.stringify(userState, null, 2), "utf8");
+    fs.writeFileSync(userStatePath, JSON.stringify(userState), "utf8");
   } catch (e) {
     console.error("[BOT] Error guardando userState:", e);
   }
@@ -200,12 +200,43 @@ function loadFollowUps() {
 }
 function saveFollowUps() {
   try {
-    fs.writeFileSync(followupsPath, JSON.stringify(followUps, null, 2), "utf8");
+    fs.writeFileSync(followupsPath, JSON.stringify(followUps), "utf8");
   } catch (e) {
     console.error("[BOT] Error guardando followUps:", e);
   }
 }
 loadFollowUps();
+
+function pruneOldState() {
+  const now = Date.now();
+  const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+  const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
+
+  let prunedFu = 0;
+  for (const [key, fu] of Object.entries(followUps)) {
+    if (fu && fu.status !== "pending" && fu.scheduledTime && (now - fu.scheduledTime) > sevenDaysMs) {
+      delete followUps[key];
+      prunedFu++;
+    }
+  }
+  if (prunedFu > 0) {
+    saveFollowUps();
+    console.log(`[SISTEMA RAM] Purgados ${prunedFu} seguimientos antiguos (>7 días).`);
+  }
+
+  let prunedChats = 0;
+  for (const u of Object.values(userState)) {
+    if (u && Array.isArray(u.chatHistory) && u.chatHistory.length > 0 && u.updatedAt && (now - u.updatedAt) > thirtyDaysMs) {
+      u.chatHistory = [];
+      prunedChats++;
+    }
+  }
+  if (prunedChats > 0) {
+    saveUserState();
+    console.log(`[SISTEMA RAM] Limpiado historial antiguo de ${prunedChats} usuarios (>30 días inactivos).`);
+  }
+}
+pruneOldState();
 
 const processedMessages = new Set();
 let currentQR = null;
@@ -1261,13 +1292,11 @@ async function executeRuleResponses(sock, remoteJid, ruleOrResponses, ruleName =
         if (fs.existsSync(fileFullPath)) {
           await safePresence(sock, "composing", remoteJid);
           if (delayMs > 0) await sleep(delayMs);
-          let buffer = fs.readFileSync(fileFullPath);
           await safeSendMessage(sock, remoteJid, {
-            image: buffer,
+            image: { url: fileFullPath },
             caption: resp.caption || ""
           });
-          buffer = null;
-          console.log(`[BOT] Enviada imagen: ${resp.path}`);
+          console.log(`[BOT] Enviada imagen (stream): ${resp.path}`);
           await safePresence(sock, "paused", remoteJid);
           await sleep(800);
         } else {
@@ -1279,28 +1308,27 @@ async function executeRuleResponses(sock, remoteJid, ruleOrResponses, ruleName =
         if (fs.existsSync(fileFullPath)) {
           await safePresence(sock, "composing", remoteJid);
           if (delayMs > 0) await sleep(delayMs);
-          let buffer = fs.readFileSync(fileFullPath);
-          const sizeMb = (buffer.length / (1024 * 1024)).toFixed(1);
+          const sizeBytes = fs.statSync(fileFullPath).size;
+          const sizeMb = (sizeBytes / (1024 * 1024)).toFixed(1);
 
           // Si el video supera 16 MB, enviarlo como archivo de video MP4 (WhatsApp soporta hasta 100 MB)
-          if (buffer.length > 16 * 1024 * 1024) {
-            console.log(`[BOT] Video pesado (${sizeMb} MB). Enviando como archivo multimedia para compatibilidad...`);
+          if (sizeBytes > 16 * 1024 * 1024) {
+            console.log(`[BOT] Video pesado (${sizeMb} MB). Enviando como archivo multimedia en stream...`);
             await safeSendMessage(sock, remoteJid, {
-              document: buffer,
+              document: { url: fileFullPath },
               mimetype: "video/mp4",
               fileName: resp.fileName || path.basename(fileFullPath),
               caption: resp.caption || ""
             });
           } else {
             await safeSendMessage(sock, remoteJid, {
-              video: buffer,
+              video: { url: fileFullPath },
               caption: resp.caption || "",
               mimetype: "video/mp4"
             });
           }
-          buffer = null;
           if (typeof global.gc === "function") global.gc();
-          console.log(`[BOT] Enviado video (${sizeMb} MB): ${resp.path}`);
+          console.log(`[BOT] Enviado video en stream (${sizeMb} MB): ${resp.path}`);
           await safePresence(sock, "paused", remoteJid);
           await sleep(800);
         } else {
@@ -1312,18 +1340,16 @@ async function executeRuleResponses(sock, remoteJid, ruleOrResponses, ruleName =
         if (fs.existsSync(fileFullPath)) {
           await safePresence(sock, "composing", remoteJid);
           if (delayMs > 0) await sleep(delayMs);
-          let buffer = fs.readFileSync(fileFullPath);
           const ext = path.extname(fileFullPath).toLowerCase();
           const defaultMime = ext === ".pdf" ? "application/pdf" : "application/octet-stream";
           await safeSendMessage(sock, remoteJid, {
-            document: buffer,
+            document: { url: fileFullPath },
             mimetype: resp.mimetype || defaultMime,
             fileName: resp.fileName || path.basename(fileFullPath),
             caption: resp.caption || ""
           });
-          buffer = null;
           if (typeof global.gc === "function") global.gc();
-          console.log(`[BOT] Enviado documento: ${resp.path}`);
+          console.log(`[BOT] Enviado documento en stream: ${resp.path}`);
           await safePresence(sock, "paused", remoteJid);
           await sleep(800);
         } else {
@@ -1361,24 +1387,22 @@ async function executeRuleResponses(sock, remoteJid, ruleOrResponses, ruleName =
             await safePresence(sock, "composing", remoteJid);
             if (delayMs > 0) await sleep(delayMs);
           }
-          let buffer = fs.readFileSync(fileFullPath);
           try {
             await safeSendMessage(sock, remoteJid, {
-              audio: buffer,
+              audio: { url: fileFullPath },
               mimetype: audioMime,
               ptt: usePtt
             });
-            console.log(`[BOT] Enviado audio (${usePtt ? "PTT nota de voz" : "archivo"}, mime: ${audioMime}): ${fileFullPath}`);
+            console.log(`[BOT] Enviado audio en stream (${usePtt ? "PTT nota de voz" : "archivo"}, mime: ${audioMime}): ${fileFullPath}`);
           } catch (audioErr) {
             console.warn(`[BOT AVISO] Falló envío directo de audio (${audioErr.message}). Reintentando como documento...`);
             await safeSendMessage(sock, remoteJid, {
-              document: buffer,
+              document: { url: fileFullPath },
               mimetype: audioMime,
               fileName: path.basename(fileFullPath)
             });
             console.log(`[BOT] Enviado audio como documento alternativo.`);
           }
-          buffer = null;
           await safePresence(sock, "paused", remoteJid);
           await sleep(800);
         } else {
@@ -1790,6 +1814,12 @@ const server = http.createServer(async (req, res) => {
       }
     });
     return;
+  }
+
+  // Endpoint API: Ping liviano para Keep-Alive (2 bytes, mínimo RAM y ancho de banda)
+  if (url === "/api/ping" && req.method === "GET") {
+    res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+    return res.end("ok");
   }
 
   // Endpoint API: Obtener reglas, productos y seguimientos en tiempo real
@@ -5353,8 +5383,8 @@ setInterval(() => {
   try {
     const isHttps = RENDER_APP_URL.startsWith("https");
     const mod = isHttps ? https : http;
-    mod.get(RENDER_APP_URL + "/api/data", (res) => {
-      // Ping keepalive exitoso
+    mod.get(RENDER_APP_URL + "/api/ping", (res) => {
+      res.resume();
     }).on("error", () => {});
   } catch (e) {}
 }, 10 * 60 * 1000);
@@ -5362,6 +5392,7 @@ setInterval(() => {
 // Gestor de Memoria RAM: Recolección periódica de basura para Render Free Tier (512 MB máx)
 setInterval(() => {
   try {
+    pruneOldState();
     const mem = process.memoryUsage();
     const rssMb = Math.round(mem.rss / (1024 * 1024));
     const heapUsedMb = Math.round(mem.heapUsed / (1024 * 1024));
