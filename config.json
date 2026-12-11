@@ -1,5 +1,6 @@
 ﻿{
     "geminiModel":  "gemini-3.5-flash-lite",
     "financePin":  "1234",
-    "geminiApiKey":  ""
+    "geminiApiKey":  "",
+    "googleSheetsTab":  "Ventas_Bot2"
 }

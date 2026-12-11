@@ -106,6 +106,87 @@ function saveSales() {
 }
 loadSales();
 
+const DEFAULT_SHEETS_URL = "https://script.google.com/macros/s/AKfycbyM5H51ZpC9AQlEwd59_9Fa2kfFNjJzVtegMMLdoqHUo69WTh_LLbAwTRekWwHT1OeJ/exec";
+function getGoogleSheetsConfig() {
+  const url = (process.env.GOOGLE_SHEETS_WEBHOOK_URL || botConfig.googleSheetsUrl || DEFAULT_SHEETS_URL).trim();
+  const tab = (
+    process.env.GOOGLE_SHEETS_TAB_NAME ||
+    botConfig.googleSheetsTab ||
+    ((process.env.RENDER_EXTERNAL_URL || "").includes("whatsapp-bot-2") ? "Ventas_Bot2" : "Ventas_Bot1")
+  ).trim();
+  return { url, tab };
+}
+
+async function pushSalesToGoogleSheets(items) {
+  const { url, tab } = getGoogleSheetsConfig();
+  if (!url || !Array.isArray(items) || items.length === 0) return;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify({ sheetName: tab, sales: items }),
+      redirect: "follow",
+      signal: controller.signal
+    });
+    clearTimeout(timer);
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (data && data.success) {
+        console.log(`[GOOGLE SHEETS] Respaldadas ${data.added ?? items.length} ventas en pestaña "${tab}".`);
+      }
+    }
+  } catch (err) {
+    console.warn(`[GOOGLE SHEETS WARN] No se pudo enviar venta a Sheets:`, err.message);
+  }
+}
+
+async function syncSalesWithGoogleSheets() {
+  const { url, tab } = getGoogleSheetsConfig();
+  if (!url) return;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    const res = await fetch(`${url}?sheet=${encodeURIComponent(tab)}`, {
+      method: "GET",
+      redirect: "follow",
+      signal: controller.signal
+    });
+    clearTimeout(timer);
+    if (!res.ok) return;
+    const data = await res.json().catch(() => null);
+    if (!data || !data.success || !Array.isArray(data.sales)) return;
+
+    const remoteIds = new Set(data.sales.map(s => String(s.id)));
+    const localIds = new Set(sales.map(s => String(s.id)));
+
+    let restored = 0;
+    for (const rs of data.sales) {
+      if (rs && rs.id && !localIds.has(String(rs.id))) {
+        sales.push(rs);
+        localIds.add(String(rs.id));
+        restored++;
+      }
+    }
+    if (restored > 0) {
+      sales.sort((a, b) => (Number(b.timestamp) || 0) - (Number(a.timestamp) || 0));
+      saveSales();
+      console.log(`[GOOGLE SHEETS] Restauradas ${restored} ventas desde "${tab}".`);
+    }
+
+    const missingRemote = sales.filter(s => s && s.id && !remoteIds.has(String(s.id)));
+    if (missingRemote.length > 0) {
+      for (let i = 0; i < missingRemote.length; i += 100) {
+        await pushSalesToGoogleSheets(missingRemote.slice(i, i + 100));
+      }
+    }
+  } catch (err) {
+    console.warn(`[GOOGLE SHEETS WARN] Error sincronizando con Sheets:`, err.message);
+  }
+}
+setTimeout(() => syncSalesWithGoogleSheets(), 5000);
+
 // 1. Gestión de Productos
 let products = [
   { id: "grafismo", name: "Grafismo Fonético", icon: "📚" },
@@ -498,6 +579,7 @@ function recordFinanceEntry({ remoteJid, remoteJidAlt, rawText, amount, clientNa
 
   sales.unshift(entry);
   saveSales();
+  pushSalesToGoogleSheets([entry]).catch(() => {});
   return entry;
 }
 
@@ -1780,6 +1862,7 @@ const server = http.createServer(async (req, res) => {
         };
         sales.unshift(manualSale);
         saveSales();
+        pushSalesToGoogleSheets([manualSale]).catch(() => {});
         console.log(`[BOT FINANZAS] Venta manual registrada: $${manualSale.amount} (${manualSale.productName})`);
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
         return res.end(JSON.stringify({ success: true, sale: manualSale }));
